@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+
+import argparse
+import numpy as np
+from ovito.data import BondsEnumerator, DataCollection
+from ovito.io import export_file, import_file
+from ovito.modifiers import (AffineTransformationModifier,
+                             ClearSelectionModifier,
+                             CreateBondsModifier,
+                             DeleteSelectedModifier,
+                             PolyhedralTemplateMatchingModifier,
+                             SelectTypeModifier)
+from scipy.spatial.transform import Rotation
+
+
+def print_frame(frame: int, data: DataCollection):
+    """Prints the current frame.
+    """
+    print(f'{"processing frame":20} : {frame:6}')
+
+
+def determine_local_orientations_and_angles(frame: int, data: DataCollection):
+    """
+    Convert quaternion orientations into Euler angles
+    with different sequences of rotations.
+    """
+    q = np.array(data.particles['Orientation'])
+
+    # scipy cannot handle zero norm quaternions,
+    # so we turn them into something with no rotation
+    zero_norm_indices = np.linalg.norm(q, axis=1) < 1e-6
+    q[zero_norm_indices, 0] = 0
+    q[zero_norm_indices, -1] = 1
+
+    # Convert quaternion to rotation objects
+    rot = Rotation.from_quat(q)
+
+    # Convert to Euler angles using different settings
+    for seq in ('xyz', 'yzx', 'zxy'):
+        euler = rot.as_euler(seq=seq, degrees=True)
+
+        # Create new particle property
+        data.particles_.create_property(f'euler_{seq}', data=euler)
+
+
+def determine_displacement(frame: int, data: DataCollection):
+    """
+    Calculate displacement of B-site cation relative to center of octahedron.
+    """
+
+    positions = data.particles.positions  # array with atomic positions
+    topology = data.particles.bonds.topology  # array with bond topology
+    bond_vectors = positions[topology[:, 1]] - positions[topology[:, 0]]
+    bond_vectors += np.dot(data.cell[:3, :3], data.particles.bonds.pbc_vectors.T).T
+
+    species = data.particles.particle_types
+    B_atoms = []
+    for B in args.species_B:
+        id_B = data.particles.particle_types.type_by_name(B).id
+        B_atoms.extend(list(np.where(species == id_B)[0]))
+
+    # Create bonds enumerator object.
+    bonds_enum = BondsEnumerator(data.particles.bonds)
+
+    # Loop over atoms.
+    displacements = []
+    for particle_index in range(data.particles.count):
+        if particle_index not in B_atoms:
+            displacements.append(np.array([0, 0, 0], dtype=np.float64))
+            continue
+
+        # Loop over bonds of current atom.
+        center_position = np.array([0, 0, 0], dtype=np.float64)
+        nbr_count = 0
+        for bond_index in bonds_enum.bonds_of_particle(particle_index):
+            # Obtain the indices of the two particles connected by the bond:
+            a = topology[bond_index, 0]
+            b = topology[bond_index, 1]
+            bvec = bond_vectors[bond_index]
+
+            # Bond directions can be arbitrary (a->b or b->a):
+            assert a == particle_index or b == particle_index
+            if a == particle_index:
+                pos = positions[particle_index] + bvec
+            else:
+                pos = positions[particle_index] - bvec
+            center_position += pos
+            nbr_count += 1
+
+        # Displacement of B-site relative to center of octahedron
+        if nbr_count == 6:
+            center_position /= nbr_count
+            displacement = positions[particle_index] - center_position
+        else:
+            displacement = np.array([-5, -5, -5])
+        displacements.append(displacement)
+
+    # Create new particle property
+    data.particles_.create_property('Displacement', data=displacements)
+
+
+if __name__ == '__main__':
+
+    parser = argparse.ArgumentParser(
+        description='Analyze the tilt angles in a perovskite structure.')
+    defval = 'movie.xyz'
+    parser.add_argument('-i', '--input_file', default=defval,
+                        help=f'input file (default: {defval})')
+    defval = 'movie-angles.xyz'
+    parser.add_argument('-o', '--output_file', default=defval,
+                        help=f'output file (default: {defval})')
+    defval = 4
+    parser.add_argument('--cutoff_BX_bonds', default=defval, type=float,
+                        help=f'cutoff for B-X bonds (default: {defval})')
+    defval = None
+    parser.add_argument('-f', '--frame', default=defval, type=int,
+                        help='only operate on the frame with this index'
+                        f' (default: {defval} = all frames)')
+    parser.add_argument('-A', '--species_A', nargs='+', help='A site species')
+    parser.add_argument('-B', '--species_B', nargs='+', help='B site species')
+    parser.add_argument('-X', '--species_X', nargs='+', help='X site species')
+    parser.add_argument('--rotate', default=True, action=argparse.BooleanOptionalAction,
+                        help='rotate cell by 45 degrees about z-axis')
+    parser.add_argument('-d', '--calculate_displacements', default=False,
+                        action=argparse.BooleanOptionalAction,
+                        help='calculate displacements of B-site cation' +
+                        ' relative to center of surrounding octahedron')
+    args = parser.parse_args()
+
+    if args.species_A is None or args.species_B is None or args.species_X is None:
+        raise ValueError('species A, B, and X must be specified')
+    for key, value in args.__dict__.items():
+        print(f'{key:20} : {value}')
+    print('')
+
+    # Load input file
+    pipeline = import_file(args.input_file)
+
+    # Print current frame (for user feedback)
+    pipeline.modifiers.append(print_frame)
+
+    # Remove atoms of A species
+    for A in args.species_A:
+        pipeline.modifiers.append(SelectTypeModifier(property='Particle Type', types=set([A])))
+    pipeline.modifiers.append(DeleteSelectedModifier())
+
+    # Rotate cell
+    if args.rotate:
+        matrix = np.array([[1/np.sqrt(2), -1/np.sqrt(2), 0, 0],
+                           [1/np.sqrt(2), 1/np.sqrt(2), 0, 0],
+                           [0, 0, 1, 0]])
+        pipeline.modifiers.append(AffineTransformationModifier(transformation=matrix))
+
+    # Create B-X bonds
+    bonds = CreateBondsModifier()
+    bonds.mode = CreateBondsModifier.Mode.Pairwise
+    for B in args.species_B:
+        for X in args.species_X:
+            bonds.set_pairwise_cutoff(B, X, args.cutoff_BX_bonds)
+    pipeline.modifiers.append(bonds)
+
+    # Calculate displacement of B-site cation relative to center of octahedron
+    if args.calculate_displacements:
+        pipeline.modifiers.append(determine_displacement)
+
+    # Determine orientation of B-site environments
+    pipeline.modifiers.append(SelectTypeModifier(property='Particle Type',
+                                                 types=set(args.species_B + args.species_X)))
+    ptmm = PolyhedralTemplateMatchingModifier()
+    ptmm.output_orientation = True
+    ptmm.only_selected = True
+    ptmm.color_by_type = False
+    ptmm.structures[PolyhedralTemplateMatchingModifier.Type.OTHER].enabled = False
+    ptmm.structures[PolyhedralTemplateMatchingModifier.Type.FCC].enabled = False
+    ptmm.structures[PolyhedralTemplateMatchingModifier.Type.HCP].enabled = False
+    ptmm.structures[PolyhedralTemplateMatchingModifier.Type.BCC].enabled = False
+    ptmm.structures[PolyhedralTemplateMatchingModifier.Type.SC].enabled = True
+    pipeline.modifiers.append(ptmm)
+    pipeline.modifiers.append(ClearSelectionModifier())
+
+    # Compute Euler angles
+    pipeline.modifiers.append(SelectTypeModifier(property='Particle Type',
+                                                 types=set(args.species_B)))
+    pipeline.modifiers.append(determine_local_orientations_and_angles)
+    pipeline.modifiers.append(ClearSelectionModifier())
+
+    # Undo rotation
+    if args.rotate:
+        rot = AffineTransformationModifier(transformation=[[1/np.sqrt(2), 1/np.sqrt(2), 0, 0],
+                                                           [-1/np.sqrt(2), 1/np.sqrt(2), 0, 0],
+                                                           [0, 0, 1, 0]])
+        pipeline.modifiers.append(rot)
+
+    # Remove atoms of X species
+    for X in args.species_X:
+        pipeline.modifiers.append(SelectTypeModifier(property='Particle Type', types=set([X])))
+    pipeline.modifiers.append(DeleteSelectedModifier())
+
+    # Write results to file
+    kwargs = dict()
+    if args.frame is not None:
+        kwargs = dict(start_frame=args.frame, end_frame=args.frame)
+
+    columns = ['Particle Type', 'Position.X', 'Position.Y', 'Position.Z',
+               'euler_xyz.1', 'euler_xyz.2', 'euler_xyz.3',
+               'euler_yzx.1', 'euler_yzx.2', 'euler_yzx.3',
+               'euler_zxy.1', 'euler_zxy.2', 'euler_zxy.3']
+    if args.calculate_displacements:
+        columns += ['Displacement.X', 'Displacement.Y', 'Displacement.Z']
+
+    export_file(pipeline, args.output_file, 'xyz',
+                columns=columns,
+                precision=5,
+                multiple_frames=True, **kwargs)
